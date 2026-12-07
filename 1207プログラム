@@ -1,0 +1,139 @@
+#include "mbed.h"
+#include <cstdlib>
+#include <cctype>
+
+// USBシリアル通信 (115200 bps, 8N1)
+Serial pc(USBTX, USBRX, 115200);
+
+// MOSFETのGateへ接続するPWM出力ピン (D9ピン)
+PwmOut light(D9);
+
+// 受信バッファ（割り込み用リングバッファ）
+#define RX_BUF_SIZE 256
+volatile char rx_buf[RX_BUF_SIZE];
+volatile int rx_head = 0;
+volatile int rx_tail = 0;
+
+// シリアル受信割り込みハンドラ（取りこぼし防止）
+void on_serial_rx() {
+    while (pc.readable()) {
+        char c = pc.getc();
+        int next_head = (rx_head + 1) % RX_BUF_SIZE;
+        if (next_head != rx_tail) {
+            rx_buf[rx_head] = c;
+            rx_head = next_head;
+        }
+    }
+}
+
+// 受信行が「0〜1000の純粋な整数」か判定し、正しければ out_val に格納する
+bool parse_duty_line(const char* line, int* out_val) {
+    // 空行は無視
+    if (line[0] == '\0') {
+        return false;
+    }
+    // 1文字ずつ数字('0'〜'9')のみで構成されているかチェック（小数点・符号・文字を弾く）
+    for (int i = 0; line[i] != '\0'; i++) {
+        if (!isdigit((unsigned char)line[i])) {
+            return false;
+        }
+    }
+    // 数値へ変換（桁数過多によるオーバーフロー防止も兼ねる）
+    long val = strtol(line, NULL, 10);
+    if (val < 0 || val > 1000) {
+        return false;
+    }
+    *out_val = (int)val;
+    return true;
+}
+
+int main() {
+    // PWM周期を 1000us (1ms = 周波数 1kHz) に設定
+    // pulsewidth_us(0〜1000) を使うことで 0〜1000 の整数値をそのままデューティ比として扱える
+    light.period_us(1000);
+    light.pulsewidth_us(0); // 電源投入直後は消灯
+
+    // シリアル受信割り込みを有効化
+    pc.attach(&on_serial_rx, Serial::RxIrq);
+
+    char line_buf[32];
+    int line_idx = 0;
+    bool line_overflow = false;
+
+    bool has_received = false;      // 起動後一度でも有効な行を受信したか
+    float current_duty = 0.0f;      // 現在のPWM出力値 (0.0 〜 1000.0)
+    float fade_start_duty = 0.0f;   // タイムアウト減光開始時の明るさ
+    bool is_fading = false;         // フェードアウト中フラグ
+
+    Timer timeout_timer;            // 最終受信からの経過時間計測用
+    timeout_timer.start();
+
+    Timer loop_timer;               // 制御周期計測用 (10ms周期)
+    loop_timer.start();
+
+    while (1) {
+        // 1. リングバッファから文字を取り出して1行ずつ処理
+        while (rx_tail != rx_head) {
+            char c = rx_buf[rx_tail];
+            rx_tail = (rx_tail + 1) % RX_BUF_SIZE;
+
+            if (c == '\n') {
+                if (!line_overflow) {
+                    line_buf[line_idx] = '\0';
+                    int parsed_val = 0;
+                    if (parse_duty_line(line_buf, &parsed_val)) {
+                        // 有効な 0〜1000 の整数行を受信
+                        has_received = true;
+                        is_fading = false;
+                        current_duty = (float)parsed_val;
+                        timeout_timer.reset(); // タイムアウト計測をリセット
+                    }
+                }
+                // 次の行に備えて行バッファをリセット
+                line_idx = 0;
+                line_overflow = false;
+            } else if (c == '\r') {
+                // シリアル端末テスト時のCR(\r)は無視してLF(\n)を待つ
+            } else {
+                if (line_idx < (int)sizeof(line_buf) - 1) {
+                    line_buf[line_idx++] = c;
+                } else {
+                    // バッファ長を超える異常な長文行はフラグを立てて破棄
+                    line_overflow = true;
+                }
+            }
+        }
+
+        // 2. 状態に応じたPWM出力値の決定
+        if (!has_received) {
+            // 一度も有効な指令が届いていない間は消灯
+            current_duty = 0.0f;
+        } else {
+            float elapsed = timeout_timer.read(); // 最後の有効行からの経過秒数
+
+            if (elapsed >= 1.0f) {
+                // 約1秒途絶えたら、10秒かけてゆっくり消灯する
+                if (!is_fading) {
+                    is_fading = true;
+                    fade_start_duty = current_duty;
+                }
+                // 1.0秒〜11.0秒の間（10秒間）で線形に0へ減少させる
+                float fade_progress = (elapsed - 1.0f) / 10.0f;
+                if (fade_progress >= 1.0f) {
+                    current_duty = 0.0f;
+                } else {
+                    current_duty = fade_start_duty * (1.0f - fade_progress);
+                }
+            }
+        }
+
+        // 3. PWM出力へ反映 (0〜1000 us)
+        light.pulsewidth_us((int)(current_duty + 0.5f));
+
+        // 10ms周期になるよう待機
+        while (loop_timer.read_ms() < 10) {
+            // 待機中も受信割り込みは裏で動作する
+        }
+        loop_timer.reset();
+    }
+}
